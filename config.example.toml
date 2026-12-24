@@ -21,7 +21,7 @@ data_dir = "~/Documents/nmr_data"   # state.sqlite, and raw/ and processed/ unle
 
 [watch]
 settle_seconds = 20   # wait between the looks of one `sync`
-settle_polls = 2      # a dataset is copied after it looked the same on this many polls
+settle_polls = 2      # a dataset is copied after it looked the same on this many looks (a heuristic)
 max_depth = 6         # how deep to look for datasets under root
 # include = ["CYR-*"] # optional: only top-level folders matching these patterns
 
@@ -34,11 +34,5 @@ max_depth = 6         # how deep to look for datasets under root
 [names]
 # Optional: how to read a sample or reaction ID out of a dataset folder name.
 # The group named "id" (or the first group) is taken and id_prefix is put in front.
-# id_regex = '^\\d{8}-[a-z0-9]+-(?P<id>.+)-\\d+\\.bkr$'
+# id_regex = '^\d{8}-[a-z0-9]+-(?P<id>.+)-\d+\.bkr$'
 # id_prefix = "CYR-"
-
-[api]
-# `nmr-fetcher serve`: this machine only. The token file is created on first start.
-# host = "127.0.0.1"
-# port = 8477
-# token_file = "~/.config/nmr-fetcher/api_token"

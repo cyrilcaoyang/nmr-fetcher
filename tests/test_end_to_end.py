@@ -1,76 +1,191 @@
-"""End-to-end check on a local source: nothing is fetched while a dataset is
-still changing, finished ones are fetched once and processed, and a synthetic
-FID with known lines comes back at the right shifts.
+"""End-to-end checks on a local source folder. No network, no real instrument data.
 
-Run:  .venv/bin/python tests/test_end_to_end.py <empty scratch folder>
+Run:  .venv/bin/python tests/test_end_to_end.py <empty scratch folder>     (or: pytest)
 """
-import json, shutil, sys, time
+import hashlib, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 import numpy as np
 import nmrglue as ng
-from nmrfetcher import fetch as F
 from nmrfetcher import api
+from nmrfetcher import fetch as F
 from nmrfetcher.sources import LocalSource
 
-scratch = Path(sys.argv[1]); src_root = scratch / "server"; data = scratch / "data"
-assert not any(scratch.iterdir()) if scratch.exists() else True, "scratch folder must be empty"
-src_root.mkdir(parents=True)
 
-# 1. spectrometer-processed dataset (the sample shipped with nmrglue)
-sample = Path(ng.__file__).parent / "fileio/tests/bruker_test_data/1"
-d1 = src_root / "CYR-20260102-example-1-42h" / "10"
-shutil.copytree(sample, d1); (d1 / "fid").write_bytes(b"\0" * 64)
-(d1 / "pdata/1/title").write_text("CYR-20260102-example-1-42h crude in CDCl3")
+def run_all(scratch: Path):
+    assert not scratch.exists() or not any(scratch.iterdir()), "scratch folder must be empty"
+    server = scratch / "server"; data = scratch / "data"
+    server.mkdir(parents=True)
+    BF, SW, TD = 161.9755930, 16000.0, 16384
+    O1 = 25.0 * BF
 
-# 2. synthetic 31P FID: lines at 30.0 and 22.5 ppm, carrier 25 ppm, no pdata
-bf, sw, td = 161.9755930, 16000.0, 16384
-o1 = 25.0 * bf
-t = np.arange(td) / sw
-fid = sum(a * np.exp(2j * np.pi * (ppm * bf - o1) * t) * np.exp(-t * 12)
-          for ppm, a in ((30.0, 1.0), (22.5, 0.6)))
-fid = (fid * 1e5 + np.random.default_rng(1).normal(0, 20, td) * (1 + 1j)).astype("complex128")
-udic = {"ndim": 1, 0: {"sw": sw, "obs": bf, "car": o1, "size": td, "label": "31P",
-                       "complex": True, "encoding": "direct", "time": True, "freq": False}}
-dic = ng.bruker.create_dic(udic)
-dic["acqus"].update(NUC1="31P", SOLVENT="CDCl3", PULPROG="zgpg30", NS=64, BF1=bf, SFO1=bf + o1 / 1e6,
-                    O1=o1, SW_h=sw, DECIM=1, DSPFVS=0, GRPDLY=0.0, DTYPA=0, BYTORDA=0, TD=2 * td)
-d2 = src_root / "CYR-20260101-powder-A" / "11"
-d2.parent.mkdir()
-ng.bruker.write(str(d2), dic, fid, overwrite=True)
 
-logs = []
-src = LocalSource(str(src_root)); db = F.open_state(data)
-assert F.poll(src, db, data, 2, log=logs.append) == [], "fetched on first sight"
-(d2 / "fid").touch()                       # dataset 2 is still being written
-time.sleep(1.1); (d2 / "fid").write_bytes((d2 / "fid").read_bytes())
-got = F.poll(src, db, data, 2, log=logs.append)
-assert got == ["CYR-20260102-example-1-42h/10"], got
-got = F.poll(src, db, data, 2, log=logs.append)
-assert got == ["CYR-20260101-powder-A/11"], got
-assert F.poll(src, db, data, 2, log=logs.append) == [], "fetched twice"
-db.close()
+    def bin_ppm(ppm):
+        """Nearest shift that sits exactly on a point of the processed (2x zero-filled) spectrum."""
+        n = 2 * TD
+        return (O1 + round((ppm * BF - O1) * n / SW) * SW / n) / BF
 
-api._process_pending({"data_dir": data}, logs.append)
-cfg = {"data_dir": data, "source": {"type": "local", "root": str(src_root)}, "watch": {"settle_seconds": 0}}
-r = api.sync(cfg); assert r["ok"] and r["new"] == [] and r["pending"] == [], r
-(src_root / "CYR-20270101-new-1" / "1").mkdir(parents=True)
-for f in ("acqus", "fid"): shutil.copy(d2 / f, src_root / "CYR-20270101-new-1" / "1" / f)
-r = api.sync(cfg); assert [d["path"] for d in r["new"]] == ["CYR-20270101-new-1/1"], r
-assert r["new"][0]["nucleus"] == "31P" and len(r["new"][0]["peaks"]) >= 2, r["new"][0]
-ls = api.list_datasets(cfg, id="CYR-20260102"); assert ls["count"] == 1, ls
-assert api.list_datasets(cfg, nucleus="31p")["count"] == 2
-assert not api.get_dataset(cfg, "nope")["ok"] and api.file_path(cfg, "../..", "meta.json") is None
-shutil.rmtree(src_root / "CYR-20270101-new-1")
-m1 = json.loads((data / "processed/CYR-20260102-example-1-42h/10/meta.json").read_text())
-assert m1["processing"].startswith("spectrometer"), m1
-assert m1["reaction_ids"] == ["CYR-20260102-example-1-42h"], m1["reaction_ids"]
-m2 = json.loads((data / "processed/CYR-20260101-powder-A/11/meta.json").read_text())
-peaks = np.loadtxt(data / "processed/CYR-20260101-powder-A/11/peaks.csv", delimiter=",", skiprows=1, ndmin=2)
-top = peaks[np.argsort(-peaks[:, 1])][:2]
-print("synthetic 31P peaks found (ppm, relative):", [(round(p, 2), round(r, 2)) for p, _, r in top])
-assert abs(top[0, 0] - 30.0) < 0.05 and abs(top[1, 0] - 22.5) < 0.05, top
-assert 0.45 < top[1, 2] < 0.75, top
-assert m2["nucleus"] == "31P" and m2["processing"].startswith("nmr-fetcher")
-# the source must be untouched apart from what this test wrote itself
-assert sorted(p.name for p in src_root.iterdir()) == ["CYR-20260101-powder-A", "CYR-20260102-example-1-42h"]
-print("\n".join(logs)); print("all checks passed")
+
+    def make_fid(folder: Path, lines, seed=1, two_d=False):
+        """Write a synthetic 31P Bruker dataset with the given (ppm, amplitude) lines."""
+        t = np.arange(TD) / SW
+        fid = sum(a * np.exp(2j * np.pi * (p * BF - O1) * t) * np.exp(-t * 12) for p, a in lines)
+        fid = (fid * 1e5 + np.random.default_rng(seed).normal(0, 20, TD) * (1 + 1j)).astype("complex128")
+        udic = {"ndim": 1, 0: {"sw": SW, "obs": BF, "car": O1, "size": TD, "label": "31P",
+                               "complex": True, "encoding": "direct", "time": True, "freq": False}}
+        dic = ng.bruker.create_dic(udic)
+        dic["acqus"].update(NUC1="31P", SOLVENT="CDCl3", PULPROG="zgpg30", NS=64, BF1=BF,
+                            SFO1=BF + O1 / 1e6, O1=O1, SW_h=SW, DECIM=1, DSPFVS=0, GRPDLY=0.0,
+                            DTYPA=0, BYTORDA=0, TD=2 * TD)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        ng.bruker.write(str(folder), dic, fid, overwrite=True)
+        if two_d:
+            (folder / "fid").rename(folder / "ser")
+
+
+    def tree_hash(root: Path) -> str:
+        h = hashlib.sha256()
+        for p in sorted(root.rglob("*")):
+            h.update(str(p.relative_to(root)).encode())
+            if p.is_file() and not p.is_symlink():
+                h.update(p.read_bytes())
+        return h.hexdigest()
+
+
+    def cfg_for(src_root=server, data_dir=data, **extra):
+        c = {"data_dir": data_dir, "raw_dir": data_dir / "raw", "processed_dir": data_dir / "processed",
+             "source": {"type": "local", "root": str(src_root)}, "watch": {"settle_seconds": 0},
+             "names": {}}
+        c.update(extra)
+        return c
+
+
+    cfg = cfg_for()
+    P1, P2 = bin_ppm(30.0), bin_ppm(22.5)
+    A = "CYR-20260101-powder-A/11"
+    make_fid(server / A, [(P1, 1.0), (P2, 0.6)])
+
+    # 1. one look never fetches; a dataset that changed between looks waits
+    r = api.sync(cfg, looks=1); assert r["ok"] and r["new"] == [] and r["pending"] == [A], r
+    time.sleep(0.01); (server / A / "fid").write_bytes((server / A / "fid").read_bytes())
+    r = api.sync(cfg, looks=1); assert r["new"] == [] and r["pending"] == [A], r
+    before = tree_hash(server)
+    r = api.sync(cfg, looks=1); assert [d["path"] for d in r["new"]] == [A], r
+    d = r["new"][0]
+    assert d["status"] == "processed" and d["nucleus"] == "31P" and d["processing"].startswith("nmr-fetcher")
+    top = sorted(d["peaks"], key=lambda p: -p["relative_height"])[:2]
+    print("31P lines found:", [(round(p["ppm"], 4), p["relative_height"]) for p in top], "expected", round(P1, 4), round(P2, 4))
+    assert abs(top[0]["ppm"] - P1) < 2e-4 and abs(top[1]["ppm"] - P2) < 2e-4, top     # sub-point accuracy
+    assert 0.5 < top[1]["relative_height"] < 0.7
+    assert all(Path(f).exists() for f in d["files"].values()) and len(d["files"]) == 4
+    assert not (Path(d["raw_dir"]) / "_nmrfetcher_manifest.json").exists()          # raw copy is exact
+    assert sorted(p.name for p in Path(d["raw_dir"]).iterdir()) == sorted(p.name for p in (server / A).iterdir())
+    assert api.sync(cfg)["new"] == [], "fetched twice"
+
+    # 2. an empty data file is never taken
+    E = "CYR-20260103-empty-1/1"
+    make_fid(server / E, [(P1, 1.0)]); (server / E / "fid").write_bytes(b"")
+    r = api.sync(cfg); assert r["new"] == [] and r["ok"] and r["pending"] == [E], r
+    shutil.rmtree(server / "CYR-20260103-empty-1")
+
+    # 3. IDs: exact, or up to a dash; never a longer number
+    make_fid(server / "CYR-20260102-example-1-42h/1", [(P1, 1.0)])
+    make_fid(server / "CYR-20260102-example-10/1", [(P2, 1.0)])
+    r = api.sync(cfg); assert len(r["new"]) == 2, r
+    got = api.list_datasets(cfg, id="CYR-20260102-example-1")["datasets"]
+    assert [d["path"] for d in got] == ["CYR-20260102-example-1-42h/1"], got
+    assert api.list_datasets(cfg, nucleus="31p")["count"] == 3
+    assert not api.list_datasets(cfg, since="yesterday")["ok"] and not api.list_datasets(cfg, limit=-1)["ok"]
+    assert not api.get_dataset(cfg, "nope")["ok"]
+
+    # 4. a dataset that changes after it was fetched: new results, old copy kept, nothing stale
+    make_fid(server / A, [(bin_ppm(40.0), 1.0)], seed=2)
+    r = api.sync(cfg); assert [d["path"] for d in r["new"]] == [A], r
+    assert abs(r["new"][0]["peaks"][0]["ppm"] - bin_ppm(40.0)) < 2e-4 and r["new"][0]["n_peaks"] == 1
+    assert len(list((data / "raw" / "CYR-20260101-powder-A").glob("11.superseded-*"))) == 1
+    # ... and when it turns into a 2D dataset, no 1D peaks or files are reported for it
+    shutil.rmtree(server / A); make_fid(server / A, [(P1, 1.0)], two_d=True)
+    r = api.sync(cfg); d = r["new"][0]
+    assert d["status"] == "skipped" and "peaks" not in d and "files" not in d, d
+
+    # 5. a dataset that disappears before it settled does not stay pending
+    G = "CYR-20260104-gone-1/1"
+    make_fid(server / G, [(P1, 1.0)])
+    assert api.sync(cfg, looks=1)["pending"] == [G]
+    shutil.rmtree(server / "CYR-20260104-gone-1")
+    r = api.sync(cfg); assert r["pending"] == [] and r["new"] == [], r
+
+    # 6. hostile entries: symlinks and odd names are skipped, never followed or copied
+    H = "CYR-20260105-hostile-1/1"
+    make_fid(server / H, [(P1, 1.0)])
+    secret = scratch / "secret.txt"; secret.write_text("do not copy")
+    os.symlink(secret, server / H / "link"); (server / H / "bad\nname").write_text("x")
+    os.symlink(server, server / "CYR-20260105-hostile-1" / "loop")
+    r = api.sync(cfg); assert [d["path"] for d in r["new"]] == [H], r
+    copied = sorted(p.name for p in (data / "raw" / H).iterdir())
+    assert "link" not in copied and "bad\nname" not in copied and "fid" in copied, copied
+
+    # 7. a copy that comes out the wrong size is reported as failed and not published
+    class Truncating(LocalSource):
+        def download(self, rel, dest):
+            super().download(rel, dest)
+            if rel.endswith("/fid"):
+                dest.write_bytes(dest.read_bytes()[:-8])
+    T = "CYR-20260106-trunc-1/1"
+    make_fid(server / T, [(P1, 1.0)])
+    db = F.open_state(data); src = Truncating(str(server))
+    F.poll(src, db, cfg["raw_dir"], cfg["processed_dir"], 2, log=lambda m: None)
+    res = F.poll(src, db, cfg["raw_dir"], cfg["processed_dir"], 2, log=lambda m: None)
+    db.close()
+    assert [f["path"] for f in res["failed"]] == [T] and not (data / "raw" / T).exists(), res
+    assert not list((data / "raw" / "CYR-20260106-trunc-1").glob(".*part*"))
+    r = api.sync(cfg); assert [d["path"] for d in r["new"]] == [T], r           # an honest copy then works
+
+    # 8. a deleted local copy is fetched again
+    shutil.rmtree(data / "raw" / T)
+    r = api.sync(cfg); assert [d["path"] for d in r["new"]] == [T], r
+
+    # 9. setups that could write into the source, or mix two sources, are refused
+    bad = cfg_for(data_dir=server / "inside")
+    r = api.sync(bad); assert not r["ok"] and "overlaps" in r["message"], r
+    assert not (server / "inside").exists()
+    other = scratch / "other-server"; make_fid(other / "X-1/1", [(P1, 1.0)])
+    r = api.sync(cfg_for(src_root=other)); assert not r["ok"] and "different source" in r["message"], r
+    solo = scratch / "solo"; make_fid(solo, [(P1, 1.0)])
+    r = api.sync(cfg_for(src_root=solo, data_dir=scratch / "data2"))
+    assert not r["ok"] and "itself one dataset" in r["message"], r
+
+    # 10. the source is byte-for-byte what the test itself put there
+    assert not any(p.name.startswith(("_nmrfetcher", ".lock", "state")) for p in server.rglob("*"))
+
+    # 11. the command line: one error shape, documented exit codes
+    conf = scratch / "config.toml"
+    conf.write_text(f'[source]\ntype = "local"\nroot = "{server}"\n[local]\ndata_dir = "{data}"\n'
+                    "[watch]\nsettle_seconds = 0\n")
+    exe = [sys.executable, "-m", "nmrfetcher.cli", "--config", str(conf)]
+    def run(*a):
+        p = subprocess.run(exe + list(a), capture_output=True, text=True)
+        return p.returncode, p.stdout, p.stderr
+    rc, out, _ = run("list", "--json"); assert rc == 0 and json.loads(out)["ok"]
+    rc, out, _ = run("list", "--json", "--id", "NOPE"); assert rc == 0 and json.loads(out)["count"] == 0
+    rc, out, _ = run("show", "--json", "--id", "NOPE"); assert rc == 1 and json.loads(out)["ok"] is False
+    rc, out, _ = run("show", "--json", "--id", "CYR-20260102-example-1", "--nucleus", "31P")
+    assert rc == 0 and json.loads(out)["path"] == "CYR-20260102-example-1-42h/1"
+    rc, out, err = run("show", T, "--id", "x"); assert rc == 2, (rc, err)
+    rc, out, err = run("list", "--limit", "-1"); assert rc == 2
+    rc, out, _ = run("list", "--json", "--since", "soon"); assert rc == 1 and json.loads(out)["ok"] is False
+    rc, out, _ = run("sync", "--json"); assert rc == 0 and json.loads(out)["failed"] == [], out
+    p = subprocess.run([sys.executable, "-m", "nmrfetcher.cli", "--config", str(scratch / "none.toml"),
+                        "list", "--json"], capture_output=True, text=True)
+    assert p.returncode == 1 and json.loads(p.stdout)["ok"] is False and "Traceback" not in p.stderr
+    rc, out, _ = run("show", H); assert rc == 0 and "\x1b" not in out
+    for c in ("sync", "list", "show", "guide", "status", "check", "mirror", "run"):
+        assert run(c, "--help")[0] == 0, c
+    print("all checks passed")
+
+
+def test_end_to_end(tmp_path):
+    run_all(tmp_path)
+
+
+if __name__ == "__main__":
+    run_all(Path(sys.argv[1]))

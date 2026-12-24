@@ -3,3 +3,13 @@ __pycache__/
 *.pyc
 config.toml
 *.log
+password
+*.sqlite
+*.sqlite-*
+.lock
+nmr_data/
+scratch/
+dist/
+build/
+*.egg-info/
+.pytest_cache/

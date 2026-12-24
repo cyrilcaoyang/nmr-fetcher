@@ -1,17 +1,22 @@
 [project]
 name = "nmr-fetcher"
-version = "0.1.0"
-description = "Pull-only watcher: mirrors finished NMR datasets from an SFTP server and processes 1D spectra with nmrglue."
+version = "0.2.0"
+description = "Pull-only NMR data fetcher: copies finished datasets from an SFTP server and processes 1D spectra with nmrglue."
 requires-python = ">=3.11"
 license = "MIT"
+authors = [{name = "Yang Cao"}]
 readme = "README.md"
+classifiers = ["Operating System :: POSIX :: Linux", "Operating System :: MacOS", "Topic :: Scientific/Engineering :: Chemistry"]
 dependencies = ["paramiko>=3.4", "nmrglue>=0.11", "numpy", "scipy", "matplotlib"]
+
+[project.urls]
+Repository = "https://github.com/cyrilcaoyang/nmr-fetcher"
 
 [project.scripts]
 nmr-fetcher = "nmrfetcher.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
