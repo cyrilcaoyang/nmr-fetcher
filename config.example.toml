@@ -1,0 +1,44 @@
+# Copy to ~/.config/nmr-fetcher/config.toml and fill in. Keep secrets out of this file:
+# it names where the key or password lives, never the secret itself.
+
+[source]
+type = "sftp"                 # "sftp", or "local" for a mounted folder
+host = "nmr.example.edu"   # as in FileZilla's Site Manager
+port = 22
+user = "your-facility-login"
+root = "/path/to/your/data"   # the top folder you see after logging in
+# Use ONE of these. A key is better if the facility accepts one.
+# key_file = "~/.ssh/id_ed25519"
+# password_file = "~/.config/nmr-fetcher/password"   # one line, chmod 600, written by you
+# The server's host key must already be in ~/.ssh/known_hosts: connect once by hand
+# with `sftp user@host` and accept the key after checking it with the facility.
+
+[local]
+data_dir = "~/Documents/nmr_data"   # state.sqlite, and raw/ and processed/ unless set below
+# raw_dir = "~/Google Drive/My Drive/Research/NMR_Data"   # optional: put raw data elsewhere
+# processed_dir = "~/Documents/nmr_data/processed"             # optional
+# Keep data_dir (the state file) OUT of a cloud-synced folder; sync clients can corrupt it.
+
+[watch]
+settle_seconds = 20   # wait between the looks of one `sync`
+settle_polls = 2      # a dataset is copied after it looked the same on this many polls
+max_depth = 6         # how deep to look for datasets under root
+# include = ["CYR-*"] # optional: only top-level folders matching these patterns
+
+[mirror]
+# Optional one-way copy of raw_dir to cloud storage with rclone, after each fetch.
+# It only copies; nothing is ever deleted on the remote. Set the remote up yourself
+# with `rclone config` (the Google sign-in is yours to do).
+# rclone_remote = "gdrive:Research/NMR_Data"
+
+[names]
+# Optional: how to read a sample or reaction ID out of a dataset folder name.
+# The group named "id" (or the first group) is taken and id_prefix is put in front.
+# id_regex = '^\\d{8}-[a-z0-9]+-(?P<id>.+)-\\d+\\.bkr$'
+# id_prefix = "CYR-"
+
+[api]
+# `nmr-fetcher serve`: this machine only. The token file is created on first start.
+# host = "127.0.0.1"
+# port = 8477
+# token_file = "~/.config/nmr-fetcher/api_token"
